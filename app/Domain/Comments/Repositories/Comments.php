@@ -184,7 +184,29 @@ class Comments
         return null;
     }
 
+    /**
+     * Save a comment, returning false if the ticket thread disappeared after validation.
+     */
     public function addComment(array $values, string $module): false|string
+    {
+        if ($module !== 'ticket' || $values['commentParent'] <= 0) {
+            return $this->insertComment($values, $module);
+        }
+
+        // Keep the parent until the reply is saved, so a concurrent delete sees the reply too.
+        return $this->db->transaction(function () use ($values, $module): false|string {
+            $parent = $this->db->table('zp_comment')
+                ->where('id', $values['commentParent'])
+                ->where('moduleId', $values['moduleId'])
+                ->sharedLock()
+                ->first(['module']);
+
+            return $parent?->module === $module ? $this->insertComment($values, $module) : false;
+        });
+    }
+
+    /** Insert the prepared row and return its id. */
+    private function insertComment(array $values, string $module): false|string
     {
         $id = $this->db->table('zp_comment')->insertGetId([
             'text' => $values['text'],
@@ -199,11 +221,31 @@ class Comments
         return $id ? (string) $id : false;
     }
 
+    /**
+     * Delete only the selected comment. Keep its replies visible in the ticket discussion
+     * as top-level comments, including those written by other people.
+     */
     public function deleteComment(int $id): bool
     {
-        return $this->db->table('zp_comment')
-            ->where('id', $id)
-            ->delete() > 0;
+        return $this->db->transaction(function () use ($id): bool {
+            $comment = $this->db->table('zp_comment')->where('id', $id)
+                ->lockForUpdate()->first(['module', 'moduleId']);
+
+            if (! $comment || ! $this->db->table('zp_comment')->where('id', $id)->delete()) {
+                return false;
+            }
+
+            if ($comment->module === 'ticket') {
+                // Older rows can point across entities. Match the module exactly, as in getComments().
+                $this->db->table('zp_comment')
+                    ->where('moduleId', $comment->moduleId)
+                    ->whereLike('module', 'ticket', caseSensitive: true)
+                    ->where('commentParent', $id)
+                    ->update(['commentParent' => 0]);
+            }
+
+            return true;
+        });
     }
 
     public function editComment(string $text, int $id): bool
